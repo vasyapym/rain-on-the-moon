@@ -1,0 +1,629 @@
+/// Rain on the Moon. Picture only: still black water reflects a warm moon; the 36-drop table breaks it, the last drop heals it.
+namespace bloodshot.rain_on_moon
+priv const TABLE_DIR: str = "target/rain_on_moon_data"
+priv const TABLE_PNG: str = "target/rain_on_moon_data/rain_table.png"
+/// Water kernel (MSL). Table: 5 cols (beat, x, z, strength, midi) x 36 rows, one IEEE-754 float per RGBA8 texel.
+/// All look values are the RW_ defines at its head.
+priv const WATER_MSL: str = "
+// ===== RAIN ON THE MOON / water kernel / LOOK VALUES (tune here) =====
+// Timing (90 BPM, 60 fps): beat b lands at t = b * 2/3 s = frame 40b.
+#define RW_SEC_PER_BEAT 0.66666667f
+#define RW_FRAME_EPS 0.00833333f
+// Camera (decision 7): locked, water plane y = 0, no horizon in frame.
+#define RW_CAM_HEIGHT 2.4f
+#define RW_PITCH_DEG 28.0f
+#define RW_VFOV_DEG 34.0f
+// Moon (decisions 7, 8): straight ahead, elevation 24 deg, radius 5 deg; reflection centred on water x=0, z=5.39.
+#define RW_MOON_ELEV_DEG 24.0f
+#define RW_MOON_RADIUS_DEG 5.0f
+#define RW_MOON_EDGE 0.0030f
+#define RW_MOON_COLOR float3(1.00f, 0.85f, 0.62f)
+#define RW_MOON_RADIANCE 15.0f
+#define RW_LIMB 0.22f
+#define RW_MARIA_DEPTH 0.20f
+#define RW_MARIA_SCALE 1.7f
+#define RW_MOON_GRAIN 0.06f
+#define RW_HALO_NEAR 0.55f
+#define RW_HALO_NEAR_FALL 0.06f
+#define RW_HALO_WIDE 0.22f
+#define RW_HALO_WIDE_FALL 0.40f
+// Sky: dark blue-green gradient and a few faint stars.
+#define RW_SKY_HORIZON float3(0.030f, 0.052f, 0.056f)
+#define RW_SKY_ZENITH float3(0.003f, 0.007f, 0.010f)
+#define RW_SKY_CURVE 0.45f
+#define RW_STAR_COLOR float3(0.95f, 0.93f, 0.86f)
+#define RW_STAR_GRID 70.0f
+#define RW_STAR_DENSITY 0.025f
+#define RW_STAR_SIZE 0.0011f
+#define RW_STAR_GAIN 0.7f
+// Water: blue-green black body, Schlick Fresnel.
+#define RW_WATER_BODY float3(0.0012f, 0.0034f, 0.0038f)
+#define RW_F0 0.02f
+#define RW_EXPOSURE 1.0f
+// Rings, one per table row. Lower notes ring wider and travel faster (gravity-wave feel).
+#define RW_WAVELENGTH 0.20f
+#define RW_REF_MIDI 74.0f
+#define RW_PITCH_TO_WAVE 0.35f
+#define RW_SPEED 0.55f
+#define RW_AMP 0.0030f
+#define RW_PACKET_W0 0.10f
+#define RW_PACKET_GROW 0.16f
+#define RW_DAMP_TAU 1.4f
+#define RW_LIFE 3.9f
+#define RW_SPREAD_R0 0.35f
+#define RW_RISE 0.05f
+#define RW_CORE 0.03f
+// Glint at impact: a short warm point of light, brightest on the moon path.
+#define RW_GLINT_GAIN 2.2f
+#define RW_GLINT_RADIUS 0.035f
+#define RW_GLINT_DECAY 0.07f
+#define RW_GLINT_FAR 0.35f
+#define RW_GLINT_PATH 0.25f
+// Fine rain with no notes: roughens the surface over beats 10-14.
+#define RW_RAIN_B0 10.0f
+#define RW_RAIN_B1 10.75f
+#define RW_RAIN_B2 13.25f
+#define RW_RAIN_B3 14.0f
+#define RW_RAIN_AMP 0.00035f
+#define RW_RAIN_WAVELENGTH 0.065f
+#define RW_RAIN_SPEED 0.22f
+#define RW_RAIN_PERIOD 0.45f
+#define RW_RAIN_LIFE 0.30f
+#define RW_RAIN_FILL 0.70f
+#define RW_RAIN_CELL0 0.46f
+#define RW_RAIN_CELL1 0.36f
+// Anti-shimmer: analytic wave filtering by pixel footprint, plus RW_SS x RW_SS supersampling (1 or 2 only).
+#define RW_AA 0.6f
+#define RW_SS 2
+// Grain: prevents banding in the dark water.
+#define RW_GRAIN 0.018f
+#define RW_GRAIN_FLOOR 0.0006f
+// ===== end of look values =====
+
+inline float rw_float(texture2d<float, access::read> map, uint col, uint row) {
+    float4 c = map.read(uint2(col, row));
+    uint4 b = uint4(round(c * 255.0f));
+    uint bits = b.x | (b.y << 8) | (b.z << 16) | (b.w << 24);
+    return as_type<float>(bits);
+}
+inline float rw_h21(float2 p) {
+    float3 q = fract(float3(p.x, p.y, p.x) * 0.1031f);
+    q += dot(q, q.yzx + 33.33f);
+    return fract((q.x + q.y) * q.z);
+}
+inline float rw_noise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 s = f * f * (3.0f - 2.0f * f);
+    float a = rw_h21(i);
+    float b = rw_h21(i + float2(1.0f, 0.0f));
+    float c = rw_h21(i + float2(0.0f, 1.0f));
+    float d = rw_h21(i + float2(1.0f, 1.0f));
+    return mix(mix(a, b, s.x), mix(c, d, s.x), s.y);
+}
+inline float rw_fbm(float2 p) {
+    float v = 0.0f;
+    float a = 0.5f;
+    for (int o = 0; o < 4; o++) {
+        v += a * rw_noise(p);
+        p = p * 2.03f + float2(17.1f, 9.7f);
+        a *= 0.5f;
+    }
+    return v;
+}
+// Radial slope dh/dr of one ring packet: h = g(r - R) cos(k (r - R)), g Gaussian of width w.
+// sigma = pixel footprint along the ring normal; exp(-0.5 (k sigma)^2) fades waves finer than a pixel.
+inline float rw_packet(float r, float R, float w, float k, float sigma) {
+    float x = r - R;
+    float iw2 = 1.0f / (w * w);
+    float g = exp(-x * x * iw2);
+    float ph = k * x;
+    float aa = exp(-0.5f * k * k * sigma * sigma);
+    return g * aa * (-2.0f * x * iw2 * cos(ph) - k * sin(ph));
+}
+inline float rw_sigma(float2 n, float fpx, float fpz, float aas) {
+    return sqrt(fpx * fpx * n.x * n.x + fpz * fpz * n.y * n.y) * aas;
+}
+// One layer of procedural rain: one tiny ring per cell per period, kept inside its cell.
+inline float2 rw_rain(float2 p, float t, float cs, float seed, float fpx, float fpz, float aas) {
+    float2 cid = floor(p / cs);
+    float2 lp = p - cid * cs;
+    float tt = t - rw_h21(cid + seed) * RW_RAIN_PERIOD;
+    float nper = floor(tt / RW_RAIN_PERIOD);
+    float age = tt - nper * RW_RAIN_PERIOD;
+    if (age > RW_RAIN_LIFE) return float2(0.0f);
+    float2 key = cid + nper * float2(7.13f, 3.71f) + seed;
+    if (rw_h21(key + 4.4f) > RW_RAIN_FILL) return float2(0.0f);
+    float2 c = cs * (0.3f + 0.4f * float2(rw_h21(key + 0.37f), rw_h21(key + 9.1f)));
+    float2 dv = lp - c;
+    float r = length(dv);
+    float2 n = dv / max(r, 1e-5f);
+    float R = RW_RAIN_SPEED * age;
+    float w = 0.025f + 0.06f * age;
+    float k = 6.2831853f / RW_RAIN_WAVELENGTH;
+    float amp = RW_RAIN_AMP * exp(-age / (0.4f * RW_RAIN_LIFE)) * (1.0f - smoothstep(0.6f * RW_RAIN_LIFE, RW_RAIN_LIFE, age)) * (1.0f - exp(-age / 0.02f));
+    return n * (amp * rw_packet(r, R, w, k, rw_sigma(n, fpx, fpz, aas)) * smoothstep(0.0f, 0.01f, r));
+}
+// Computed night sky seen along a reflected ray: gradient, halo, stars, textured moon.
+inline float3 rw_sky(float3 R, float3 mdir, float3 mu, float moon_r) {
+    float el = asin(clamp(R.y, 0.0f, 1.0f));
+    float3 col = mix(RW_SKY_HORIZON, RW_SKY_ZENITH, pow(saturate(el / 1.5707963f), RW_SKY_CURVE));
+    float d = length(R - mdir);
+    float od = max(d - moon_r, 0.0f);
+    col += RW_MOON_COLOR * (RW_HALO_NEAR * exp(-od / RW_HALO_NEAR_FALL) + RW_HALO_WIDE * exp(-od / RW_HALO_WIDE_FALL));
+    float2 sg = float2(atan2(R.x, R.z) * cos(el), el) * RW_STAR_GRID;
+    float2 cid = floor(sg);
+    if (rw_h21(cid + float2(41.0f, 7.0f)) < RW_STAR_DENSITY) {
+        float2 sp = cid + 0.2f + 0.6f * float2(rw_h21(cid + float2(3.1f, 9.2f)), rw_h21(cid + float2(8.4f, 1.7f)));
+        float dd = length(sg - sp) / RW_STAR_GRID;
+        float mag = 0.25f + 0.75f * pow(rw_h21(cid + float2(5.5f, 2.2f)), 3.0f);
+        col += RW_STAR_COLOR * (RW_STAR_GAIN * mag * exp(-dd * dd / (RW_STAR_SIZE * RW_STAR_SIZE)) * smoothstep(1.8f * moon_r, 3.5f * moon_r, d));
+    }
+    float disc = 1.0f - smoothstep(moon_r - RW_MOON_EDGE, moon_r + RW_MOON_EDGE, d);
+    if (disc > 0.0f) {
+        float2 q = float2(R.x, dot(R, mu)) / moon_r;
+        float rho2 = saturate(dot(q, q));
+        float limb = mix(1.0f - RW_LIMB, 1.0f, sqrt(1.0f - rho2));
+        float mare = smoothstep(0.42f, 0.68f, rw_fbm(q * RW_MARIA_SCALE + float2(3.7f, 1.3f))) * RW_MARIA_DEPTH;
+        float fine = (rw_fbm(q * 7.0f + float2(11.0f, 5.0f)) - 0.5f) * RW_MOON_GRAIN;
+        col = mix(col, RW_MOON_COLOR * (RW_MOON_RADIANCE * limb * (1.0f - mare + fine)), disc);
+    }
+    return col;
+}
+kernel void rain_water(
+    device half4 *img [[buffer(0)]],
+    constant BmCustomUni &u [[buffer(1)]],
+    texture2d<float, access::read> table [[texture(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.rw || gid.y >= u.rh) return;
+    uint gx = u.x0 + gid.x;
+    uint gy = u.y0 + gid.y;
+    if (gx >= u.w || gy >= u.h) return;
+    const float D2R = 0.017453293f;
+    float W = float(u.w);
+    float H = float(u.h);
+    float aspect = W / H;
+    float th = tan(0.5f * RW_VFOV_DEG * D2R);
+    float pitch = RW_PITCH_DEG * D2R;
+    float3 fwd = float3(0.0f, -sin(pitch), cos(pitch));
+    float3 up = float3(0.0f, cos(pitch), sin(pitch));
+    float me = RW_MOON_ELEV_DEG * D2R;
+    float3 mdir = float3(0.0f, sin(me), cos(me));
+    float3 mu = float3(0.0f, cos(me), -sin(me));
+    float moon_r = RW_MOON_RADIUS_DEG * D2R;
+    float t = u.time_s;
+    float beat = t / RW_SEC_PER_BEAT;
+    // Pixel footprint on the water (world units): across (x) and along depth (z).
+    float pa = 2.0f * th / H;
+    float cpx = ((float(gx) + 0.5f) / W * 2.0f - 1.0f) * aspect * th;
+    float cpy = (1.0f - (float(gy) + 0.5f) / H * 2.0f) * th;
+    float3 dc = normalize(fwd + float3(cpx, 0.0f, 0.0f) + up * cpy);
+    float tc = RW_CAM_HEIGHT / max(-dc.y, 1e-4f);
+    float fpx = tc * pa;
+    float fpz = tc * pa / max(-dc.y, 0.05f);
+    float aas = RW_AA / float(RW_SS);
+    float2 hc = float2(tc * dc.x, tc * dc.z);
+    const int NS = RW_SS * RW_SS;
+    float3 dirs[4];
+    float2 hits[4];
+    float2 grads[4];
+    float glints[4];
+    for (int s = 0; s < NS; s++) {
+        float ox = (float(s % RW_SS) + 0.5f) / float(RW_SS) - 0.5f;
+        float oy = (float(s / RW_SS) + 0.5f) / float(RW_SS) - 0.5f;
+        float px = ((float(gx) + 0.5f + ox) / W * 2.0f - 1.0f) * aspect * th;
+        float py = (1.0f - (float(gy) + 0.5f + oy) / H * 2.0f) * th;
+        float3 d = normalize(fwd + float3(px, 0.0f, 0.0f) + up * py);
+        float tt = RW_CAM_HEIGHT / max(-d.y, 1e-4f);
+        dirs[s] = d;
+        hits[s] = float2(tt * d.x, tt * d.z);
+        grads[s] = float2(0.0f);
+        glints[s] = 0.0f;
+    }
+    // Drops: table rows (beat, x, z, strength, midi). A ring is born on its table frame (glint first, ring next).
+    uint rows = min(table.get_height(), 64u);
+    for (uint i = 0u; i < rows; i++) {
+        float age = t - rw_float(table, 0u, i) * RW_SEC_PER_BEAT;
+        if (age < -RW_FRAME_EPS || age > RW_LIFE) continue;
+        age = max(age, 0.0f);
+        float2 c = float2(rw_float(table, 1u, i), rw_float(table, 2u, i));
+        float st = rw_float(table, 3u, i);
+        float midi = rw_float(table, 4u, i);
+        float lr = exp2((RW_REF_MIDI - midi) / 12.0f * RW_PITCH_TO_WAVE);
+        float k = 6.2831853f / (RW_WAVELENGTH * lr);
+        float R = RW_SPEED * sqrt(lr) * age;
+        float w = RW_PACKET_W0 * lr + RW_PACKET_GROW * age;
+        float amp = st * RW_AMP * lr * exp(-age / RW_DAMP_TAU) * (1.0f - smoothstep(0.5f * RW_LIFE, RW_LIFE, age)) * (1.0f - exp(-age / RW_RISE)) / sqrt(1.0f + R / RW_SPREAD_R0);
+        float gl = st * RW_GLINT_GAIN * exp(-age / RW_GLINT_DECAY);
+        float rc = length(hc - c);
+        float margin = 2.0f * max(fpx, fpz);
+        bool ring_near = abs(rc - R) < 3.5f * w + margin;
+        bool glint_near = gl > 0.001f && rc < 6.0f * RW_GLINT_RADIUS + 3.0f * margin;
+        if (!ring_near && !glint_near) continue;
+        float gr2 = RW_GLINT_RADIUS * RW_GLINT_RADIUS;
+        float gwx = max(gr2, fpx * fpx);
+        float gwz = max(gr2, fpz * fpz);
+        float gnorm = gr2 / sqrt(gwx * gwz);
+        for (int s = 0; s < NS; s++) {
+            float2 dv = hits[s] - c;
+            float r = length(dv);
+            float2 n = dv / max(r, 1e-5f);
+            if (ring_near) {
+                grads[s] += n * (amp * rw_packet(r, R, w, k, rw_sigma(n, fpx, fpz, aas)) * smoothstep(0.0f, RW_CORE, r));
+            }
+            if (glint_near) {
+                glints[s] += gl * gnorm * exp(-dv.x * dv.x / gwx - dv.y * dv.y / gwz);
+            }
+        }
+    }
+    // Fine rain, beats 10-14 only.
+    float renv = smoothstep(RW_RAIN_B0, RW_RAIN_B1, beat) * (1.0f - smoothstep(RW_RAIN_B2, RW_RAIN_B3, beat));
+    if (renv > 0.001f) {
+        for (int s = 0; s < NS; s++) {
+            grads[s] += renv * (rw_rain(hits[s], t, RW_RAIN_CELL0, 0.0f, fpx, fpz, aas) + rw_rain(hits[s] + float2(0.17f, 0.29f), t + 0.21f, RW_RAIN_CELL1, 19.0f, fpx, fpz, aas));
+        }
+    }
+    // Shade: reflect each sub-ray off the rippled surface into the computed sky.
+    float3 acc = float3(0.0f);
+    for (int s = 0; s < NS; s++) {
+        float3 d = dirs[s];
+        float3 N = normalize(float3(-grads[s].x, 1.0f, -grads[s].y));
+        float3 Rf = reflect(d, N);
+        if (Rf.y < 0.02f) { Rf.y = 0.02f; Rf = normalize(Rf); }
+        float cosi = saturate(-dot(d, N));
+        float F = RW_F0 + (1.0f - RW_F0) * pow(1.0f - cosi, 5.0f);
+        float3 col = RW_WATER_BODY * (1.0f - F) + F * rw_sky(Rf, mdir, mu, moon_r);
+        float d0 = length(float3(d.x, -d.y, d.z) - mdir);
+        col += RW_MOON_COLOR * (glints[s] * mix(RW_GLINT_FAR, 1.0f, exp(-d0 / RW_GLINT_PATH)));
+        acc += col;
+    }
+    acc *= RW_EXPOSURE / float(NS);
+    float fr = floor(t * 60.0f + 0.5f);
+    float2 gp = float2(float(gx), float(gy));
+    float gn = rw_h21(gp + fr * float2(61.8f, 41.4f)) + rw_h21(gp * 1.37f + fr * float2(23.6f, 77.1f)) - 1.0f;
+    acc = max(acc * (1.0f + RW_GRAIN * gn) + RW_GRAIN_FLOOR * gn, float3(0.0f));
+    img[gy * u.stride + gx] = half4(acc.r, acc.g, acc.b, 1.0f);
+}
+"
+priv fn push_f32_bits(mut out: Vec<u8>, value: f32) {
+    let bits = value.to_bits()
+    out.push((bits & 0xffu32).to_u8())
+    out.push(((bits >> 8u32) & 0xffu32).to_u8())
+    out.push(((bits >> 16u32) & 0xffu32).to_u8())
+    out.push(((bits >> 24u32) & 0xffu32).to_u8())
+}
+priv fn push_drop(mut out: Vec<u8>, beat: f32, x: f32, z: f32, strength: f32, midi: f32) {
+    push_f32_bits(mut out, beat)
+    push_f32_bits(mut out, x)
+    push_f32_bits(mut out, z)
+    push_f32_bits(mut out, strength)
+    push_f32_bits(mut out, midi)
+}
+/// Writes the 5x36 RGBA8 drop table (beat, x, z, strength, midi), always from the rows below.
+priv fn write_table() needs { std.sys.Fs } fails { bloodshot.Error } {
+    std.sys.Fs.make_dir_all(TABLE_DIR) ?? ()
+    let rgba: Vec<u8> = Vec.with_capacity(5 * 36 * 4)
+    push_drop(mut rgba, 4.0, 0.3, 6.2, 0.7, 81.0)
+    push_drop(mut rgba, 5.0, -1.6, 7.6, 0.5, 78.0)
+    push_drop(mut rgba, 6.0, 1.2, 4.0, 0.5, 76.0)
+    push_drop(mut rgba, 6.75, -0.9, 8.8, 0.4, 71.0)
+    push_drop(mut rgba, 7.5, -0.35, 4.9, 0.6, 69.0)
+    push_drop(mut rgba, 8.0, 2.1, 6.6, 0.45, 71.0)
+    push_drop(mut rgba, 8.5, -2.4, 5.8, 0.5, 74.0)
+    push_drop(mut rgba, 9.0, 0.4, 6.8, 0.55, 76.0)
+    push_drop(mut rgba, 9.5, -1.4, 3.6, 0.5, 78.0)
+    push_drop(mut rgba, 9.75, 2.8, 9.0, 0.45, 81.0)
+    push_drop(mut rgba, 10.0, 0.2, 5.6, 0.5, 74.0)
+    push_drop(mut rgba, 10.5, -2.0, 7.2, 0.35, 78.0)
+    push_drop(mut rgba, 10.75, 2.4, 9.2, 0.3, 69.0)
+    push_drop(mut rgba, 11.0, 1.5, 4.4, 0.4, 81.0)
+    push_drop(mut rgba, 11.25, -1.1, 8.0, 0.35, 71.0)
+    push_drop(mut rgba, 11.5, -0.45, 6.4, 0.4, 76.0)
+    push_drop(mut rgba, 11.75, 3.1, 8.4, 0.3, 83.0)
+    push_drop(mut rgba, 12.0, 0.1, 4.6, 0.45, 69.0)
+    push_drop(mut rgba, 12.0, -3.3, 9.4, 0.3, 86.0)
+    push_drop(mut rgba, 12.25, 1.9, 5.2, 0.35, 78.0)
+    push_drop(mut rgba, 12.5, -0.25, 6.0, 0.4, 74.0)
+    push_drop(mut rgba, 12.5, 2.6, 7.8, 0.3, 88.0)
+    push_drop(mut rgba, 12.75, -1.3, 3.4, 0.35, 71.0)
+    push_drop(mut rgba, 12.75, 0.35, 6.3, 0.35, 76.0)
+    push_drop(mut rgba, 13.0, 0.45, 5.0, 0.45, 81.0)
+    push_drop(mut rgba, 13.0, -2.7, 6.9, 0.3, 76.0)
+    push_drop(mut rgba, 13.0, 1.0, 9.7, 0.25, 90.0)
+    push_drop(mut rgba, 13.25, -0.15, 6.7, 0.4, 83.0)
+    push_drop(mut rgba, 13.25, 1.6, 3.3, 0.3, 66.0)
+    push_drop(mut rgba, 13.5, 0.3, 4.4, 0.4, 78.0)
+    push_drop(mut rgba, 13.5, -3.6, 8.1, 0.3, 86.0)
+    push_drop(mut rgba, 13.5, 2.2, 5.9, 0.3, 69.0)
+    push_drop(mut rgba, 13.75, -0.4, 5.4, 0.5, 74.0)
+    push_drop(mut rgba, 13.75, 3.0, 7.4, 0.3, 81.0)
+    push_drop(mut rgba, 13.75, -1.5, 3.9, 0.3, 64.0)
+    push_drop(mut rgba, 16.0, 0.0, 5.39, 1.0, 50.0)
+    bloodshot.save_rgba_png(TABLE_PNG, 5u32, 36u32, rgba)?
+}
+// ===== Rain on the Moon: soundtrack add-on (sound head, round 57) =====
+// WIRING (orchestrator), inside rain_on_moon_scene(), right after `write_table()?` (TABLE_DIR then exists):
+//   let bounce = build_soundtrack()
+//   bloodshot.write_wav_i16(SOUND_WAV, bounce.buffer)?
+// and in the Scene literal replace `audio: []` with:
+//   audio: [bloodshot.AudioClip.single(SOUND_WAV)]
+// std.sys.Fs is already in the fn's `needs`. `audio.sfx.Track` is used exactly as in probe_sound_type.blood.
+
+priv const SOUND_WAV: str = "target/rain_on_moon_data/soundtrack.wav"
+priv const SOUND_SR: u32 = 48000u32
+priv const SOUND_DUR_NS: u64 = 18_666_666_666u64 // = bloodshot.ms(56000) / 3, frames 0..1119
+priv const SIXTEENTH_NUM_NS: u64 = 500_000_000u64 // one sixteenth = 500_000_000 / 3 ns = 10 frames
+priv const SEMITONE: f32 = 1.0594631 // 2^(1/12)
+priv const QUARTER_DOWN: f32 = 0.97153194 // 2^(-1/24): note length halves every two octaves up
+// ---------- GAINS AND TUNING (all knobs here) ----------
+// master
+priv const MASTER_LUFS: f32 = -20.5
+priv const MASTER_DBTP: f32 = -2.5
+// glass-bell voice: gain ~ strength, pan ~ x, dullness (less harm2, lower gain, shorter) ~ distance z
+priv const NOTE_GAIN: f32 = 0.24
+priv const DIST_GAIN_DROP: f32 = 0.40 // the farthest drop plays at 60 %
+priv const HARM2_NEAR: f32 = 0.16
+priv const HARM2_FAR: f32 = 0.03
+priv const DUR_FAR_SCALE: f32 = 0.85 // the farthest drop rings 15 % shorter
+priv const PAN_SPAN: f32 = 4.0 // x / PAN_SPAN, clamped to -1..1
+priv const PAN_WIDTH: f32 = 0.8 // keeps L/R correlation well above 0.15
+priv const Z_NEAR: f32 = 3.3
+priv const Z_FAR: f32 = 9.7
+priv const DUR_A4_MS: f32 = 2600.0 // ring length at A4, scaled by pitch
+// shower (beats 10..14 = sixteenths 40..56): shorter, softer, crowd-compensated
+priv const SHOWER_Q_START: u64 = 40u64
+priv const SHOWER_Q_END: u64 = 56u64
+priv const SHOWER_DUR_SCALE: f32 = 0.6
+priv const SHOWER_GAIN_SCALE: f32 = 0.85
+priv const CROWD_WINDOW_Q: u64 = 1u64 // neighbours within one sixteenth
+priv const CROWD_K: f32 = 0.2 // gain x 1/(1 + K * neighbours)
+// the answer (row at beat 16, midi 50 = D3): main D3, a D2 under it, a faint D4 glass
+priv const ANSWER_Q: u64 = 64u64
+priv const FINAL_GAIN: f32 = 0.30
+priv const FINAL_DUR_MS: f32 = 7600.0 // beat 16 -> ends at 18.27 s, before beat 28
+priv const FINAL_SUB_GAIN: f32 = 0.16
+priv const FINAL_SUB_HARM2: f32 = 0.25
+priv const FINAL_GLASS_GAIN: f32 = 0.05
+priv const FINAL_GLASS_DUR_MS: f32 = 2800.0
+// rain texture: overlapping one-beat noise grains every half beat, 9.5 -> 13 (last grain ends at beat 14)
+priv const RAIN_GAIN: f32 = 0.07 // bright hiss layer
+priv const RAIN_BODY_GAIN: f32 = 0.035 // soft body layer
+priv const RAIN_FIRST_Q: u64 = 38u64
+priv const RAIN_LAST_Q: u64 = 52u64
+priv const RAIN_STEP_Q: u64 = 2u64
+priv const RAIN_GRAIN_MS: f32 = 666.667
+priv const RAIN_FLOOR: f32 = 0.25 // first grain at 25 %
+priv const RAIN_RAMP_STEP: f32 = 0.125 // full by the grain at beat 12.5
+priv const RAIN_Q: f32 = 0.6
+priv const RAIN_PAN: f32 = 0.4
+// low bed: periodic studio bed in 2 s tiles, crossfaded coherently, so it can fade in steps
+priv const BED_ROOT_HZ: f32 = 73.42 // D2
+priv const BED_LEVEL_DB: f32 = -29.0 // RMS pre-master; probe's QA-safe floor for quiet windows
+priv const BED_PERIOD_S: f32 = 2.0
+priv const BED_PERIOD_NS: u64 = 2_000_000_000u64
+priv const BED_XFADE_NS: u64 = 10_000_000u64 // matches add_music's 10 ms edge fades
+priv const BED_START_NS: u64 = 150_000_000u64 // keeps the first 20 ms silent
+priv const BED_TILES: u64 = 9u64 // 0.15 s .. 18.16 s; last 0.5 s silent
+priv const BED_GAINS_DB: [f32; 9] = [-8.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -8.0] // QA tuning (sound head knob): mid tiles 0 dB so no mid-track quiet window
+// reverb: dark water hall, foley only
+priv const FOLEY_SEND: f32 = 0.34
+priv const REV_DECAY_S: f32 = 2.6
+priv const REV_PREDELAY_MS: f32 = 28.0
+priv const REV_DAMP: f32 = 0.62
+priv const REV_EARLY: f32 = 0.18
+priv const REV_HPF_HZ: f32 = 110.0
+
+// ---------- the accepted drop table (q = beat * 4, i.e. sixteenths) ----------
+priv struct Drop {
+q: u64
+x: f32
+z: f32
+s: f32
+midi: i32
+}
+priv const DROPS: [Drop; 36] = [
+Drop { q: 16u64, x: 0.3, z: 6.2, s: 0.7, midi: 81 }, Drop { q: 20u64, x: -1.6, z: 7.6, s: 0.5, midi: 78 }
+Drop { q: 24u64, x: 1.2, z: 4.0, s: 0.5, midi: 76 }, Drop { q: 27u64, x: -0.9, z: 8.8, s: 0.4, midi: 71 }
+Drop { q: 30u64, x: -0.35, z: 4.9, s: 0.6, midi: 69 }, Drop { q: 32u64, x: 2.1, z: 6.6, s: 0.45, midi: 71 }
+Drop { q: 34u64, x: -2.4, z: 5.8, s: 0.5, midi: 74 }, Drop { q: 36u64, x: 0.4, z: 6.8, s: 0.55, midi: 76 }
+Drop { q: 38u64, x: -1.4, z: 3.6, s: 0.5, midi: 78 }, Drop { q: 39u64, x: 2.8, z: 9.0, s: 0.45, midi: 81 }
+Drop { q: 40u64, x: 0.2, z: 5.6, s: 0.5, midi: 74 }, Drop { q: 42u64, x: -2.0, z: 7.2, s: 0.35, midi: 78 }
+Drop { q: 43u64, x: 2.4, z: 9.2, s: 0.3, midi: 69 }, Drop { q: 44u64, x: 1.5, z: 4.4, s: 0.4, midi: 81 }
+Drop { q: 45u64, x: -1.1, z: 8.0, s: 0.35, midi: 71 }, Drop { q: 46u64, x: -0.45, z: 6.4, s: 0.4, midi: 76 }
+Drop { q: 47u64, x: 3.1, z: 8.4, s: 0.3, midi: 83 }, Drop { q: 48u64, x: 0.1, z: 4.6, s: 0.45, midi: 69 }
+Drop { q: 48u64, x: -3.3, z: 9.4, s: 0.3, midi: 86 }, Drop { q: 49u64, x: 1.9, z: 5.2, s: 0.35, midi: 78 }
+Drop { q: 50u64, x: -0.25, z: 6.0, s: 0.4, midi: 74 }, Drop { q: 50u64, x: 2.6, z: 7.8, s: 0.3, midi: 88 }
+Drop { q: 51u64, x: -1.3, z: 3.4, s: 0.35, midi: 71 }, Drop { q: 51u64, x: 0.35, z: 6.3, s: 0.35, midi: 76 }
+Drop { q: 52u64, x: 0.45, z: 5.0, s: 0.45, midi: 81 }, Drop { q: 52u64, x: -2.7, z: 6.9, s: 0.3, midi: 76 }
+Drop { q: 52u64, x: 1.0, z: 9.7, s: 0.25, midi: 90 }, Drop { q: 53u64, x: -0.15, z: 6.7, s: 0.4, midi: 83 }
+Drop { q: 53u64, x: 1.6, z: 3.3, s: 0.3, midi: 66 }, Drop { q: 54u64, x: 0.3, z: 4.4, s: 0.4, midi: 78 }
+Drop { q: 54u64, x: -3.6, z: 8.1, s: 0.3, midi: 86 }, Drop { q: 54u64, x: 2.2, z: 5.9, s: 0.3, midi: 69 }
+Drop { q: 55u64, x: -0.4, z: 5.4, s: 0.5, midi: 74 }, Drop { q: 55u64, x: 3.0, z: 7.4, s: 0.3, midi: 81 }
+Drop { q: 55u64, x: -1.5, z: 3.9, s: 0.3, midi: 64 }, Drop { q: 64u64, x: 0.0, z: 5.39, s: 1.0, midi: 50 }
+]
+
+// ---------- helpers (plain arithmetic only) ----------
+priv fn q_ns(q: u64) -> u64 { q * SIXTEENTH_NUM_NS / 3u64 }
+priv fn clampf(v: f32, lo: f32, hi: f32) -> f32 { if v < lo { lo } else if v > hi { hi } else { v } }
+priv fn midi_hz(midi: i32) -> f32 {
+let f = 440.0
+let k = midi
+while k > 69 { f = f * SEMITONE
+k = k - 1 }
+while k < 69 { f = f / SEMITONE
+k = k + 1 }
+f
+}
+priv fn pitch_len(midi: i32) -> f32 { // 2^(-(midi-69)/24)
+let f = 1.0
+let k = midi
+while k > 69 { f = f * QUARTER_DOWN
+k = k - 1 }
+while k < 69 { f = f / QUARTER_DOWN
+k = k + 1 }
+f
+}
+priv fn crowd_gain(q: u64) -> f32 { // softer when neighbours land within one sixteenth
+let others: f32 = -1.0 // the row itself is counted once
+for d in DROPS {
+let dq = if d.q > q { d.q - q } else { q - d.q }
+if dq <= CROWD_WINDOW_Q { others = others + 1.0 }
+}
+1.0 / (1.0 + CROWD_K * others)
+}
+
+priv fn build_soundtrack() -> bloodshot.MixBounce {
+let mg = bloodshot.MixGraph.new(SOUND_DUR_NS, SOUND_SR)
+// 1. Glass bells from the table; the answer row gets the long low D.
+for d in DROPS {
+let at = q_ns(d.q)
+let dist = clampf((d.z - Z_NEAR) / (Z_FAR - Z_NEAR), 0.0, 1.0)
+let pan = clampf(d.x / PAN_SPAN, -1.0, 1.0) * PAN_WIDTH
+let harm2 = HARM2_NEAR + (HARM2_FAR - HARM2_NEAR) * dist
+let hz = midi_hz(d.midi)
+if d.q == ANSWER_Q {
+mg.foley.chime(at, hz.to_f64(), FINAL_DUR_MS.to_f64(), harm2.to_f64(), pan, (FINAL_GAIN * d.s).to_f64())
+mg.foley.chime(at, (hz * 0.5).to_f64(), FINAL_DUR_MS.to_f64(), FINAL_SUB_HARM2.to_f64(), pan, (FINAL_SUB_GAIN * d.s).to_f64())
+mg.foley.chime(at, (hz * 2.0).to_f64(), FINAL_GLASS_DUR_MS.to_f64(), harm2.to_f64(), pan, (FINAL_GLASS_GAIN * d.s).to_f64())
+} else {
+let dur = DUR_A4_MS * pitch_len(d.midi) * (1.0 - (1.0 - DUR_FAR_SCALE) * dist)
+let gain = NOTE_GAIN * d.s * (1.0 - DIST_GAIN_DROP * dist) * crowd_gain(d.q)
+if d.q >= SHOWER_Q_START && d.q < SHOWER_Q_END {
+dur = dur * SHOWER_DUR_SCALE
+gain = gain * SHOWER_GAIN_SCALE
+}
+mg.foley.chime(at, hz.to_f64(), dur.to_f64(), harm2.to_f64(), pan, gain.to_f64())
+}
+}
+// 2. Rain: half-beat-spaced, one-beat noise grains; rises, then stops at beat 14 (sin^1.5 tail, no click).
+let q = RAIN_FIRST_Q
+let ramp = RAIN_FLOOR
+let side: f32 = 1.0
+while q <= RAIN_LAST_Q {
+let at = q_ns(q)
+mg.foley.sweep(at, RAIN_GRAIN_MS.to_f64(), 4600.0, 3000.0, RAIN_Q.to_f64(), RAIN_PAN * side, -RAIN_PAN * side, (RAIN_GAIN * ramp).to_f64())
+mg.foley.sweep(at, RAIN_GRAIN_MS.to_f64(), 1300.0, 900.0, RAIN_Q.to_f64(), -0.6 * RAIN_PAN * side, 0.6 * RAIN_PAN * side, (RAIN_BODY_GAIN * ramp).to_f64())
+ramp = clampf(ramp + RAIN_RAMP_STEP, 0.0, 1.0)
+side = -side
+q = q + RAIN_STEP_Q
+}
+// 3. Low bed: 2 s periodic tiles of length 2.01 s, overlapped 10 ms so the edge fades sum to unity.
+let k = 0u64
+for g in BED_GAINS_DB {
+if k < BED_TILES {
+let bed = audio.sfx.Track.new(BED_PERIOD_NS + BED_XFADE_NS, SOUND_SR)
+bed.add_studio_bed(BED_PERIOD_S.to_f64(), BED_ROOT_HZ.to_f64(), BED_LEVEL_DB)
+mg.add_music(audio.sfx.Track.to_buffer(bed), BED_START_NS + k * BED_PERIOD_NS, 0u64, BED_PERIOD_NS + BED_XFADE_NS, g)
+}
+k = k + 1u64
+}
+// 4. Reverb (foley only; the bed stays dry and centred) and master.
+mg.set_reverb_sends(0.0, 0.0, FOLEY_SEND)
+mg.reverb = bloodshot.AuxReverbConfig {
+decay_s: REV_DECAY_S, predelay_ms: REV_PREDELAY_MS, damp: REV_DAMP, size: 1.0, early_level: REV_EARLY
+input_hpf_hz: REV_HPF_HZ, flush_tail: false
+}
+mg.target_lufs = MASTER_LUFS
+mg.max_dbtp = MASTER_DBTP
+mg.bounce_report()
+}
+
+const TITLE_TEXT: str = "Rain on the Moon"
+const TITLE_FONT: str = "/System/Library/Fonts/NewYork.ttf"
+const TITLE_FACE: u8 = 20u8
+const TITLE_SIZE: f32 = 34.0          // pt (68 px in the 1080p frame)
+const TITLE_TRACK: f32 = 0.04         // em
+const TITLE_GAPS: f32 = 15.0          // 16 graphemes, 15 gaps
+const TITLE_CENTER_X: f32 = 480.0     // pt, same axis as the moon
+const TITLE_Y: f32 = 388.0            // pt, top of the line box
+const TITLE_ALPHA: f32 = 0.85         // peak opacity; ink is sRGB 232, 223, 202
+const TITLE_IN_NS: u64 = 15_000_000_000u64      // beat 22.5, frame 900
+const TITLE_IN_DUR_NS: u64 = 1_000_000_000u64   // 1.5 beats, full at beat 24, frame 960
+const FADE_NS: u64 = 17_500_000_000u64          // beat 26.25, frame 1050
+const FADE_DUR_NS: u64 = 1_000_000_000u64       // 1.5 beats, black at beat 27.75, frame 1110
+
+priv struct Water {
+    shader: bloodshot.gpu.ShaderId
+    params: bloodshot.gpu.CustomParams
+    title_table: Option<bloodshot.FaceTable>
+    title_x: f32
+}
+impl bloodshot.Painter for Water {
+    fn draw(r: Water, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t_s = bloodshot.secs(sample.t_ns)
+        stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.studio_neutral())
+        stage.full_frame(r.shader.stamp(r.params), t_s)
+        // Unfilled root stack keeps the shader plate as backdrop; the title head draws here later.
+        v.stack("root", ui.Box { w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            // Title: opacity only, no movement. Squared because the UI composites in linear light.
+            if sample.t_ns > TITLE_IN_NS {
+                let p = bloodshot.ramp(sample.t_ns, TITLE_IN_NS, TITLE_IN_DUR_NS)
+                let ink = ui.Color.srgb(232u8, 223u8, 202u8, p * p * TITLE_ALPHA)
+                let style = bloodshot.TypeStyle.new(TITLE_SIZE, TITLE_FACE, ink).tracking(TITLE_TRACK)
+                let _ = match r.title_table {
+                    .Some(t) => t.type_line(mut v, mut stage, "title", TITLE_TEXT, r.title_x, TITLE_Y, style, 0.0, 0u64)
+                    .None => stage.type_line(mut v, "title", TITLE_TEXT, r.title_x, TITLE_Y, style)
+                }
+            }
+            // Final fade: black over water, moon and title. Must stay the last thing drawn.
+            if sample.t_ns > FADE_NS {
+                let q = 1.0 - bloodshot.ramp(sample.t_ns, FADE_NS, FADE_DUR_NS)
+                let black = ui.Color.srgb(0u8, 0u8, 0u8, 1.0 - q * q)
+                let _ = bloodshot.draw_panel_spec(mut v, "final_fade", ui.Rect.new(0.0, 0.0, 960.0, 540.0), bloodshot.PanelSpec { fill: black })
+            }
+        }
+    }
+}
+pub fn rain_on_moon_scene() -> bloodshot.Scene<Water> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    write_table()?
+    let bounce = build_soundtrack()
+    bloodshot.write_wav_i16(SOUND_WAV, bounce.buffer)?
+    let shaders = bloodshot.gpu.ShaderTable {}
+    let shader = shaders.add(bloodshot.gpu.CustomShaderSpec {
+        id: 0u32
+        name: "rain_water"
+        entry: "rain_water"
+        msl: WATER_MSL
+        data_map: TABLE_PNG
+    })?
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Stillness")
+    seq.seek(bloodshot.ms(2667))
+    let _ = seq.beat("First drop")
+    seq.seek(bloodshot.ms(6667))
+    let _ = seq.beat("Shower")
+    seq.seek(bloodshot.ms(10667))
+    let _ = seq.beat("Last drop")
+    seq.seek(bloodshot.ms(14667))
+    let _ = seq.beat("Whole moon")
+    let params = bloodshot.gpu.CustomParams.zero()
+    let _ = bloodshot.register_font_file(TITLE_FONT, TITLE_FACE)
+    let title_table: Option<bloodshot.FaceTable> = bloodshot.FaceTable.measure(TITLE_FACE)
+    let title_extra = TITLE_GAPS * TITLE_TRACK * TITLE_SIZE
+    let title_w = match bloodshot.FaceTable.measure(TITLE_FACE) {
+        .Some(t) => t.advance(TITLE_TEXT, TITLE_SIZE) + title_extra
+        .None => bloodshot.exact_advance(TITLE_TEXT, TITLE_SIZE, TITLE_FACE) + title_extra
+    }
+    let title_x = TITLE_CENTER_X - title_w * 0.5
+    let fonts: Vec<bloodshot.FontSpec> = Vec.with_capacity(1)
+    fonts.push(bloodshot.FontSpec { slot: TITLE_FACE, spec: TITLE_FONT })
+    bloodshot.Scene<Water> {
+        title: "Rain on the Moon"
+        duration_ns: bloodshot.ms(56000) / 3
+        tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec.hd1080p60()
+        rig: Water { shader, params, title_table: move title_table, title_x }
+        shaders: move shaders
+        fonts: move fonts
+        auto_glide: true
+        audio: [bloodshot.AudioClip.single(SOUND_WAV)]
+    }
+}
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        try { bloodshot.run_cli(rain_on_moon_scene()?) } catch {
+            e => { std.sys.Stdio.eprintln("Rain on the Moon: ${e.detail}"); 1u8 }
+        }
+    }
+}
